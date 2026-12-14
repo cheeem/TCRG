@@ -1,4 +1,4 @@
-// velomatrix <ifname> [cpu] [spin|sleep]
+// <ifname> [cpu] [spin|sleep]
 #define _GNU_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
