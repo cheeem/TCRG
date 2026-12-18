@@ -138,7 +138,7 @@ $S=100-4.75-3.75-2.25=\mathbf{89.25}$. As the trend catches up, the $2.25$ fades
 | `policy_gen` bump | weights, bounds, $\lambda,\gamma,B_0,Z,T,\alpha$, floors | full sweep; trends and baselines preserved |
 | `schema_gen` bump | metric slots remapped | XDP rejects old-generation packets, membership cleared, settle window, cold start (trends re-seeded, baselines re-initialised, two sweeps) |
 
-## 11. Known limitations (worth stating in the paper)
+## 11. Known limitations
 
 1. **Diagonal covariance.** Metrics are treated as independent; correlated metrics (queue depth and latency) double-count.
 2. **Fleet-relative, not capacity-relative.** $z$ measures deviation from the fleet norm, so on a heterogeneous fleet a large node's low latency
