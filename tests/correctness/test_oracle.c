@@ -3,18 +3,18 @@
 #define _GNU_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
-#include "common/fake_xdp.h"
-#include "engine.h"
+#include "ingress_write.h"
+#include "scorer.h"
 #include "score.h"
 
 #define N 96
 #define M 4
 
-static struct vm_ingress *ing;
-static struct vm_cfg_store *cs;
-static struct vm_score_publisher *pub;
-static struct vm_engine *eng;
-static struct vm_cfg cfg;
+static struct tire_ingress *ing;
+static struct tire_cfg_store *cs;
+static struct tire_score_publisher *pub;
+static struct tire_scorer *eng;
+static struct tire_cfg cfg;
 static float x[N][METRICS_CAP];
 static uint64_t now_ns = 1000000000ULL;
 static int failures;
@@ -34,13 +34,13 @@ static float frand(void) {
 
 static void send_all(void) {
   for (int n = 0; n < N; n++) {
-    fake_xdp_write(ing, (uint32_t)n, (uint16_t)cfg.schema_gen, x[n]);
+    tire_ingress_write(ing, (uint32_t)n, (uint16_t)cfg.schema_gen, x[n]);
   }
 }
 
 static void step_at(uint64_t t) {
   now_ns = t;
-  vm_engine_step(eng, now_ns);
+  tire_scorer_step(eng, now_ns);
 }
 
 static void run_epochs(int count) {
@@ -72,7 +72,7 @@ static double ref_score(int n, const double *mu, const double *sigma, const doub
     }
   }
   double s = cfg.base_score + lin - cfg.lambda_outlier * out - cfg.gamma_spike * vel;
-  return fmax(s, VM_SCORE_EPS);
+  return fmax(s, TIRE_SCORE_EPS);
 }
 
 static void fleet_stats(double *mu, double *sigma) {
@@ -109,8 +109,8 @@ static void fleet_stats(double *mu, double *sigma) {
 
 static void compare_all(const char *label, const double *mu, const double *sigma) {
   float sc[NODES_CAP];
-  vm_engine_publish(eng, pub, now_ns);
-  vm_score_copy(pub, sc, NULL);
+  tire_scorer_publish(eng, pub, now_ns);
+  tire_score_copy(pub, sc, NULL);
   int bad = 0;
   double worst = 0.0;
   for (int n = 0; n < N; n++) {
@@ -127,7 +127,7 @@ static void compare_all(const char *label, const double *mu, const double *sigma
 
 int main(void) {
   srand(99);
-  printf("[oracle] kernel tier: %s\n", VM_SIMD_NAME);
+  printf("[oracle] kernel tier: %s\n", TIRE_SIMD_NAME);
   ing = aligned_alloc(64, (sizeof(*ing) + 63) & ~63UL);
   cs = aligned_alloc(64, (sizeof(*cs) + 63) & ~63UL);
   pub = aligned_alloc(64, (sizeof(*pub) + 63) & ~63UL);
@@ -135,7 +135,7 @@ int main(void) {
   memset(ing, 0, sizeof(*ing));
   memset(pub, 0, sizeof(*pub));
 
-  vm_cfg_defaults(&cfg);
+  tire_cfg_defaults(&cfg);
   cfg.metrics_len = M;
   const float w[M] = {-1.0f, -0.5f, 0.25f, -2.0f};
   for (int m = 0; m < METRICS_CAP; m++) {
@@ -144,9 +144,9 @@ int main(void) {
     cfg.weight[m] = m < M ? w[m] : 0.0f;
   }
   cfg.max[1] = 1.0f;
-  vm_cfg_store_init(cs, &cfg);
+  tire_cfg_store_init(cs, &cfg);
   cfg.schema_gen = 1;
-  vm_engine_init(eng, ing, cs);
+  tire_scorer_init(eng, ing, cs);
 
   const float base[M] = {10.0f, 0.5f, 40.0f, 2.0f};
   for (int n = 0; n < N; n++) {
@@ -172,7 +172,7 @@ int main(void) {
   // tile must include the spike penalty computed against its OLD trend, with the OLD fleet baselines.
   double old_x0 = x[5][0];
   x[5][0] = (float)(old_x0 * 3.0);
-  fake_xdp_write(ing, 5, (uint16_t)cfg.schema_gen, x[5]);
+  tire_ingress_write(ing, 5, (uint16_t)cfg.schema_gen, x[5]);
   step_at(now_ns + 1000000ULL);
   double trend[M];
   for (int m = 0; m < M; m++) {
@@ -180,8 +180,8 @@ int main(void) {
   }
   trend[0] = old_x0;
   float sc[NODES_CAP];
-  vm_engine_publish(eng, pub, now_ns);
-  vm_score_copy(pub, sc, NULL);
+  tire_scorer_publish(eng, pub, now_ns);
+  tire_score_copy(pub, sc, NULL);
   double eng_mu[M];
   double eng_sigma[M];
   for (int m = 0; m < M; m++) {
@@ -198,8 +198,8 @@ int main(void) {
   for (int i = 0; i < 60; i++) {
     send_all();
     step_at(now_ns + 50000000ULL);
-    vm_engine_publish(eng, pub, now_ns);
-    vm_score_copy(pub, sc, NULL);
+    tire_scorer_publish(eng, pub, now_ns);
+    tire_score_copy(pub, sc, NULL);
     monotone = monotone && (sc[5] >= prev - 0.05f);
     prev = sc[5];
   }

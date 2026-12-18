@@ -32,7 +32,14 @@ def check(path):
     lines = open(path).read().split('\n')
     in_macro = False
     prev = ';'
+    in_block = False
     for i, raw in enumerate(lines, 1):
+        if in_block:
+            in_block = '*/' not in raw
+            continue
+        if raw.lstrip().startswith('/*') and '*/' not in raw:
+            in_block = True
+            continue
         line = strip(raw)
         s = line.strip()
         was_macro = in_macro

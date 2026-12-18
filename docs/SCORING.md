@@ -1,8 +1,8 @@
-# VeloMatrix scoring model
+# TIRE scoring model (Telemetry-Informed Routing Engine)
 
-Every symbol below maps to a field in `src/config.h` (`vm_cfg`) or to engine state in `src/engine.h`
-(`vm_engine`). The implementation is `vm_score_tile` in `src/score.h` (SIMD) with a scalar oracle
-`vm_score_tile_ref`; `tests/correctness/test_oracle.c` checks the engine against an independent
+Every symbol below maps to a field in `src/config.h` (`tire_cfg`) or to engine state in `src/scorer.h`
+(`tire_scorer`). The implementation is `tire_score_tile` in `src/score.h` (SIMD) with a scalar oracle
+`tire_score_tile_ref`; `tests/correctness/test_oracle.c` checks the engine against an independent
 double-precision implementation of exactly this document (max relative error about 1e-7).
 
 ## 1. Notation
@@ -15,13 +15,13 @@ double-precision implementation of exactly this document (max relative error abo
 | $w_m$ | preference weight; $w_m<0$ means *lower is better* | `cfg.weight` |
 | $b_m = -\operatorname{sgn}(w_m)$ | direction of "bad" ($+1$: high is bad) | `cfg.bad_dir` |
 | $[\ell_m, u_m]$ | circuit-breaker bounds (finite) | `cfg.min`, `cfg.max` |
-| $\mu_m, s_m^2$ | fleet mean / variance (EWMA) | `engine.mean`, `engine.variance` |
-| $\sigma_m$ | variance after floors; $\sigma_m^{-1}$ is cached | `engine.inv_std` |
-| $\tau_{i,m}$ | node's own smoothed history ("trend") | `engine.trend` |
+| $\mu_m, s_m^2$ | fleet mean / variance (EWMA) | `scorer.mean`, `scorer.variance` |
+| $\sigma_m$ | variance after floors; $\sigma_m^{-1}$ is cached | `scorer.inv_std` |
+| $\tau_{i,m}$ | node's own smoothed history ("trend") | `scorer.trend` |
 | $Z$ | z-score clip | `cfg.z_clip` |
 | $\lambda, \gamma$ | outlier / spike penalty weights | `cfg.lambda_outlier`, `cfg.gamma_spike` |
 | $B_0$ | base score | `cfg.base_score` |
-| $\varepsilon$ | floor for valid nodes ($10^{-3}$) | `VM_SCORE_EPS` |
+| $\varepsilon$ | floor for valid nodes ($10^{-3}$) | `TIRE_SCORE_EPS` |
 
 ## 2. Eligibility (circuit breaker)
 
@@ -30,7 +30,7 @@ $$V_i \;=\; \mathbb{1}[i\in\mathcal{A}]\;\prod_{m=1}^{M}\mathbb{1}\big[\ell_m \l
 A node is eligible if and only if $V_i = 1$. Three consequences:
 
 * NaN fails every ordered comparison, so a NaN sample makes the node ineligible.
-* `vm_cfg_finalize` forces $\ell_m,u_m$ to be finite, hence $V_i=1 \Rightarrow$ every $x_{i,m}$ is finite.
+* `tire_cfg_finalize` forces $\ell_m,u_m$ to be finite, hence $V_i=1 \Rightarrow$ every $x_{i,m}$ is finite.
   This invariant is what lets the rest of the math run branch-free with no NaN checks.
 * Ineligible nodes are excluded from the fleet statistics below, so a broken exporter cannot poison the baseline.
 

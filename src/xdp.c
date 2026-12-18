@@ -1,4 +1,4 @@
-// VeloMatrix XDP ingest: parse telemetry, publish it into the shared matrix, drop the packet.
+// TIRE XDP ingest: parse telemetry, publish it into the shared matrix, drop the packet.
 // Build: clang -O2 -g -target bpf -mcpu=v3 -D__TARGET_ARCH_<arch>   (see Makefile)
 #include <linux/bpf.h>
 #include <linux/in.h>
@@ -14,27 +14,27 @@ struct {
   __uint(map_flags, BPF_F_MMAPABLE); // required for mmap(); the original map lacked it
   __uint(max_entries, 1);
   __type(key, __u32);
-  __type(value, struct vm_ingress);
+  __type(value, struct tire_ingress);
 } state_map SEC(".maps");
 
 // Release store for the seqlock "write finished" marker. BPF bytecode is arch independent,
 // so pick the cheapest form that is still correct on the arch we were built for.
 #if defined(__BPF_FEATURE_LOAD_ACQ_STORE_REL) /* clang >= 20, -mcpu=v4 */
-#define VM_STORE_RELEASE(p, v) __atomic_store_n((p), (v), __ATOMIC_RELEASE)
+#define TIRE_STORE_RELEASE(p, v) __atomic_store_n((p), (v), __ATOMIC_RELEASE)
 #elif defined(__TARGET_ARCH_x86) /* TSO: compiler barrier + plain store IS a release store */
-#define VM_STORE_RELEASE(p, v)                                                                                         \
+#define TIRE_STORE_RELEASE(p, v)                                                                                       \
   do {                                                                                                                 \
     __asm__ __volatile__("" ::: "memory");                                                                             \
     *(volatile __typeof__(*(p)) *)(p) = (v);                                                                           \
   } while (0)
 #else /* weakly ordered JIT target: use a fully ordered cmpxchg */
-#define VM_STORE_RELEASE(p, v) ((void)__sync_val_compare_and_swap((p), (v) - 1, (v)))
+#define TIRE_STORE_RELEASE(p, v) ((void)__sync_val_compare_and_swap((p), (v) - 1, (v)))
 #endif
 
 #define LOAD_ONCE(p) (*(volatile __typeof__(*(p)) *)(p))
 
 SEC("xdp")
-int vm_xdp_ingest(struct xdp_md *ctx) {
+int tire_xdp_ingest(struct xdp_md *ctx) {
   void *data = (void *)(long)ctx->data;
   void *data_end = (void *)(long)ctx->data_end;
 
@@ -67,13 +67,13 @@ int vm_xdp_ingest(struct xdp_md *ctx) {
     return XDP_PASS;
   }
 
-  const struct vm_wire_packet *pkt = (const void *)(udp + 1);
+  const struct tire_wire_packet *pkt = (const void *)(udp + 1);
   if ((const void *)(pkt + 1) > data_end) {
     return XDP_PASS;
   }
 
   __u32 zero = 0;
-  struct vm_ingress *g = bpf_map_lookup_elem(&state_map, &zero);
+  struct tire_ingress *g = bpf_map_lookup_elem(&state_map, &zero);
   if (!g) {
     return XDP_DROP;
   }
@@ -110,7 +110,7 @@ int vm_xdp_ingest(struct xdp_md *ctx) {
   }
 
   // 3. Release: data visible before the even marker.
-  VM_STORE_RELEASE(sp, s + 2);
+  TIRE_STORE_RELEASE(sp, s + 2);
 
   // 4. Liveness + dirty. Test-before-set: under steady load the bit is already set, so skip the locked RMW
   //    (avoids bouncing the shared mask line between NIC cores). Ordering is safe: see DESIGN notes in README.

@@ -9,8 +9,8 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
-#include "common/fake_xdp.h"
-#include "engine.h"
+#include "scorer.h"
+#include "ingress_write.h"
 
 #define SIM_QMAX 512
 #define SIM_TIMEOUT_S 1.0
@@ -153,7 +153,7 @@ static void sim_node_metrics(struct sim_cluster *c, int node, double now, float 
 }
 
 // Nodes report round-robin, evenly phased across the period.
-static void sim_emit_reports(struct sim_cluster *c, double now, struct vm_ingress *ing, uint16_t gen) {
+static void sim_emit_reports(struct sim_cluster *c, double now, struct tire_ingress *ing, uint16_t gen) {
   while (now >= c->next_report) {
     int node = c->report_cursor;
     c->report_cursor = (c->report_cursor + 1) % c->n;
@@ -163,23 +163,23 @@ static void sim_emit_reports(struct sim_cluster *c, double now, struct vm_ingres
     }
     float m[METRICS_CAP];
     sim_node_metrics(c, node, now, m);
-    fake_xdp_write(ing, (uint32_t)node, gen, m);
+    tire_ingress_write(ing, (uint32_t)node, gen, m);
   }
 }
 
 // ---- engine glue on the simulated clock -------------------------------------------------------------
-struct sim_vm {
-  struct vm_ingress *ing;
-  struct vm_cfg_store *cs;
-  struct vm_score_publisher *pub;
-  struct vm_engine *eng;
+struct sim_tire {
+  struct tire_ingress *ing;
+  struct tire_cfg_store *cs;
+  struct tire_score_publisher *pub;
+  struct tire_scorer *eng;
   uint64_t last_pub_ns;
   uint64_t min_pub_ns;
   bool pending;
   uint16_t gen;
 };
 
-static void sim_vm_init(struct sim_vm *vm, double report_period) {
+static void sim_tire_init(struct sim_tire *vm, double report_period) {
   memset(vm, 0, sizeof(*vm));
   vm->ing = aligned_alloc(64, (sizeof(*vm->ing) + 63) & ~63UL);
   vm->cs = aligned_alloc(64, (sizeof(*vm->cs) + 63) & ~63UL);
@@ -187,8 +187,8 @@ static void sim_vm_init(struct sim_vm *vm, double report_period) {
   vm->eng = aligned_alloc(64, (sizeof(*vm->eng) + 63) & ~63UL);
   memset(vm->ing, 0, sizeof(*vm->ing));
   memset(vm->pub, 0, sizeof(*vm->pub));
-  struct vm_cfg cfg;
-  vm_cfg_defaults(&cfg);
+  struct tire_cfg cfg;
+  tire_cfg_defaults(&cfg);
   cfg.metrics_len = SIM_METRICS;
   const float w[SIM_METRICS] = {-1.0f, -0.5f, -1.0f, -2.0f, -0.25f, -0.5f};
   for (int m = 0; m < METRICS_CAP; m++) {
@@ -200,13 +200,13 @@ static void sim_vm_init(struct sim_vm *vm, double report_period) {
   cfg.max[3] = 0.5f; // >50% errors trips the breaker
   uint32_t timeout = (uint32_t)(report_period * 1000.0 * 6.0);
   cfg.node_timeout_ms = timeout < 500 ? 500 : timeout;
-  vm_cfg_store_init(vm->cs, &cfg);
+  tire_cfg_store_init(vm->cs, &cfg);
   vm->gen = 1;
-  vm_engine_init(vm->eng, vm->ing, vm->cs);
+  tire_scorer_init(vm->eng, vm->ing, vm->cs);
   vm->min_pub_ns = 100000; // coalesce publishes to one per 100 us of simulated time
 }
 
-static void sim_vm_free(struct sim_vm *vm) {
+static void sim_tire_free(struct sim_tire *vm) {
   free(vm->ing);
   free(vm->cs);
   free(vm->pub);
@@ -217,14 +217,14 @@ static inline uint64_t sim_ns(double t) {
   return 1000000000ULL + (uint64_t)(t * 1e9);
 }
 
-static inline void sim_vm_tick(struct sim_vm *vm, double t) {
+static inline void sim_tire_tick(struct sim_tire *vm, double t) {
   uint64_t ns = sim_ns(t);
-  unsigned r = vm_engine_step(vm->eng, ns);
-  if (r & VM_STEP_CHANGED) {
+  unsigned r = tire_scorer_step(vm->eng, ns);
+  if (r & TIRE_STEP_CHANGED) {
     vm->pending = true;
   }
   if (vm->pending && ns - vm->last_pub_ns >= vm->min_pub_ns) {
-    vm_engine_publish(vm->eng, vm->pub, ns);
+    tire_scorer_publish(vm->eng, vm->pub, ns);
     vm->last_pub_ns = ns;
     vm->pending = false;
   }

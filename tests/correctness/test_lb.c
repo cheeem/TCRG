@@ -2,10 +2,10 @@
 #define _GNU_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
-#include "router_algos.h"
+#include "lb.h"
 
 #define NE 200
-static struct vm_score_publisher *pub;
+static struct tire_score_publisher *pub;
 static float scores[NODES_CAP];
 static int failures;
 
@@ -20,27 +20,18 @@ static int failures;
 
 static void publish_scores(void) {
   uint16_t ids[NODES_CAP];
-  float cum[NODES_CAP];
+  float cusum[NODES_CAP];
   uint32_t n = 0;
   float acc = 0.0f;
   for (uint32_t i = 0; i < NODES_CAP; i++) {
     if (scores[i] > 0.0f) {
       ids[n] = (uint16_t)i;
       acc += scores[i];
-      cum[n] = acc;
+      cusum[n] = acc;
       n++;
     }
   }
-  vm_score_publish(pub, scores, ids, cum, n, n, 0, 250, 5.0f, 1);
-}
-
-static vm_route_fn find(const char *name) {
-  for (size_t i = 0; i < vm_strategies_len; i++) {
-    if (strcmp(vm_strategies[i].name, name) == 0) {
-      return vm_strategies[i].fn;
-    }
-  }
-  return NULL;
+  tire_score_publish(pub, scores, ids, cusum, n, n, 0, 250, 5.0f, 1);
 }
 
 static double total_weight(void) {
@@ -76,20 +67,20 @@ int main(void) {
   publish_scores();
 
   const int picks = 200000;
-  struct vm_ticket *tk = malloc(sizeof(*tk) * (size_t)picks);
-  struct vm_route_req *rq = malloc(sizeof(*rq) * (size_t)picks);
+  struct tire_ticket *tk = malloc(sizeof(*tk) * (size_t)picks);
+  struct tire_lb_request *rq = malloc(sizeof(*rq) * (size_t)picks);
   int *counts = calloc(NODES_CAP, sizeof(int));
-  struct vm_route_state *st = aligned_alloc(64, (sizeof(*st) + 63) & ~63UL);
+  struct tire_lb_state *st = aligned_alloc(64, (sizeof(*st) + 63) & ~63UL);
 
-  for (size_t s = 0; s < vm_strategies_len; s++) {
-    const char *name = vm_strategies[s].name;
-    printf("[router:%s]\n", name);
-    vm_route_state_init(st, 1234);
+  for (size_t s = 0; s < TIRE_LB_STRATEGY_COUNT; s++) {
+    const char *name = tire_lb_strategy_name((enum tire_lb_strategy)s);
+    printf("[lb:%s]\n", name);
+    tire_lb_state_init(st, 1234);
     for (int i = 0; i < picks; i++) {
       rq[i].key = (uint64_t)i * 0x9E3779B97F4A7C15ULL;
-      rq[i].last_node = NO_NODE;
+      rq[i].last_node = TIRE_NO_NODE;
     }
-    vm_strategies[s].fn(pub, st, rq, tk, (size_t)picks);
+    tire_lb_batch(pub, st, (enum tire_lb_strategy)s, rq, tk, (size_t)picks);
     memset(counts, 0, NODES_CAP * sizeof(int));
     int ineligible = 0;
     int same = 0;
@@ -136,14 +127,14 @@ int main(void) {
       int bad = proportional(counts, picks, 6.0);
       CHECK(bad == 0, "rendezvous load share: %d nodes outside 6 sigma", bad);
       // determinism + minimal disruption: removing one node moves ONLY its keys, and to their old runner-up
-      struct vm_ticket *tk2 = malloc(sizeof(*tk2) * (size_t)picks);
-      vm_strategies[s].fn(pub, st, rq, tk2, (size_t)picks);
+      struct tire_ticket *tk2 = malloc(sizeof(*tk2) * (size_t)picks);
+      tire_lb_batch(pub, st, (enum tire_lb_strategy)s, rq, tk2, (size_t)picks);
       CHECK(memcmp(tk, tk2, sizeof(*tk) * (size_t)picks) == 0, "same key must give the same ticket");
       int victim = tk[0].primary_node_index;
       float saved = scores[victim];
       scores[victim] = 0.0f;
       publish_scores();
-      vm_strategies[s].fn(pub, st, rq, tk2, (size_t)picks);
+      tire_lb_batch(pub, st, (enum tire_lb_strategy)s, rq, tk2, (size_t)picks);
       int moved_wrong = 0;
       int moved = 0;
       for (int i = 0; i < picks; i++) {
@@ -182,9 +173,7 @@ int main(void) {
   }
 
   // stickiness: only the sticky variant retains `last_node`, and only while it is eligible and within the margin
-  printf("[router:sp2c stickiness]\n");
-  vm_route_fn sp2c = find("sp2c");
-  vm_route_fn p2c = find("p2c");
+  printf("[lb:sp2c stickiness]\n");
   int top = 0;
   for (int i = 0; i < NODES_CAP; i++) {
     top = scores[i] > scores[top] ? i : top;
@@ -199,29 +188,29 @@ int main(void) {
   int kept_p2c = 0;
   int kept_dead = 0;
   for (int i = 0; i < 20000; i++) {
-    struct vm_route_req r = {.key = (uint64_t)i, .last_node = (uint16_t)mid};
-    struct vm_ticket t;
-    sp2c(pub, st, &r, &t, 1);
+    struct tire_lb_request r = {.key = (uint64_t)i, .last_node = (uint16_t)mid};
+    struct tire_ticket t;
+    tire_lb_batch(pub, st, TIRE_LB_SP2C, &r, &t, 1);
     kept += t.primary_node_index == mid;
-    p2c(pub, st, &r, &t, 1);
+    tire_lb_batch(pub, st, TIRE_LB_P2C, &r, &t, 1);
     kept_p2c += t.primary_node_index == mid;
     r.last_node = 1; // odd id: ineligible
-    sp2c(pub, st, &r, &t, 1);
+    tire_lb_batch(pub, st, TIRE_LB_SP2C, &r, &t, 1);
     kept_dead += t.primary_node_index == 1;
   }
   printf("  node within margin kept %d/20000 (sticky) vs %d/20000 (plain p2c)\n", kept, kept_p2c);
   CHECK(kept > kept_p2c * 3, "sticky must retain a near-best last node far more often");
   CHECK(kept_dead == 0, "an ineligible last node must never be retained");
 
-  // empty publisher: NO_NODE tickets for every strategy
+  // empty publisher: TIRE_NO_NODE tickets for every strategy
   memset(scores, 0, sizeof(scores));
   publish_scores();
-  for (size_t s = 0; s < vm_strategies_len; s++) {
-    struct vm_route_req r = {.key = 1, .last_node = NO_NODE};
-    struct vm_ticket t;
-    vm_strategies[s].fn(pub, st, &r, &t, 1);
-    CHECK(t.primary_node_index == NO_NODE && (t.flags & VM_FLAG_NO_NODE), "%s: empty fleet must give NO_NODE",
-          vm_strategies[s].name);
+  for (size_t s = 0; s < TIRE_LB_STRATEGY_COUNT; s++) {
+    struct tire_lb_request r = {.key = 1, .last_node = TIRE_NO_NODE};
+    struct tire_ticket t;
+    tire_lb_batch(pub, st, (enum tire_lb_strategy)s, &r, &t, 1);
+    CHECK(t.primary_node_index == TIRE_NO_NODE && (t.flags & TIRE_TICKET_NO_NODE),
+          "%s: empty fleet must give TIRE_NO_NODE", tire_lb_strategy_name((enum tire_lb_strategy)s));
   }
 
   printf("%s (%d failures)\n", failures ? "FAIL" : "PASS", failures);

@@ -1,6 +1,3 @@
-node_modules
-*.wasm
-judge/bin/
-*bin/
-*build/
-iter*
+build/*
+results/*
+docs

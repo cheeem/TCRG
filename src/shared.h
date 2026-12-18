@@ -27,7 +27,7 @@ _Static_assert(METRICS_CAP == TILE_WIDTH, "node slot == 1 cache line, transposed
 // sits at offset 42 in an Ethernet/IPv4/UDP frame and is not 4-byte aligned.
 // schema_gen is the low 16 bits of cfg.schema_gen the sender believes is current; XDP drops
 // packets whose generation differs from ingress.schema_gen (late packets after a schema change).
-struct vm_wire_packet {
+struct tire_wire_packet {
   uint16_t node_id;
   uint16_t schema_gen;
   float metrics[METRICS_CAP];
@@ -35,12 +35,12 @@ struct vm_wire_packet {
 
 // One node's metrics: exactly one cache line. The XDP writer touches ONE line
 // of payload instead of 16 (AoSoA), and nodes never false-share with each other.
-struct vm_node_slot {
+struct tire_node_slot {
   float m[METRICS_CAP];
 } __attribute__((aligned(64)));
 
 // Single BPF_MAP_TYPE_ARRAY entry (BPF_F_MMAPABLE), mmap'd MAP_SHARED into the scorer.
-struct vm_ingress {
+struct tire_ingress {
   // Current schema generation (low 16 bits). Written only by the scorer, read by every XDP packet,
   // so it lives alone on its line and stays shared-clean in the NIC cores' caches.
   uint32_t schema_gen __attribute__((aligned(64)));
@@ -51,5 +51,5 @@ struct vm_ingress {
   uint64_t alive_nodes[NODE_MASK_WORDS] __attribute__((aligned(64)));
   // Per-node seqlock, 16 x u32 = one cache line per tile. Even = idle, odd = write in progress.
   uint32_t seq[TILES_LEN][TILE_WIDTH] __attribute__((aligned(64)));
-  struct vm_node_slot nodes[NODES_CAP] __attribute__((aligned(64)));
+  struct tire_node_slot nodes[NODES_CAP] __attribute__((aligned(64)));
 } __attribute__((aligned(64)));

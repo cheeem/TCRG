@@ -3,25 +3,20 @@
 #include <string.h>
 #include "shared.h"
 #include "config.h"
-#include "strategy.h"
+#include "tire.h"
 #include "util.h"
 
-#define VM_STEP_WORKED 1u  // something was processed (don't idle)
-#define VM_STEP_CHANGED 2u // scores changed (publish)
+#define TIRE_STEP_WORKED 1u  // something was processed (don't idle)
+#define TIRE_STEP_CHANGED 2u // scores changed (publish)
 
 // ---------------------------------------------------------------------------
 // Score publisher: scorer -> transport threads, 4-slot ring. (Data structure only; the consumer
-// side, i.e. everything that turns a slot into a routing ticket, lives in router.c.)
+// side, i.e. everything that turns a slot into a routing ticket, lives in lb.c.)
 // ---------------------------------------------------------------------------
-#define VM_SCORE_RING_SLOTS 4
-#define VM_SCORE_RING_MASK (VM_SCORE_RING_SLOTS - 1)
+#define TIRE_SCORE_RING_SLOTS 4
+#define TIRE_SCORE_RING_MASK (TIRE_SCORE_RING_SLOTS - 1)
 
-#define VM_FLAG_STICKY (1u << 0)
-#define VM_FLAG_DEGRADED (1u << 1)
-#define VM_FLAG_NO_BACKUP (1u << 2)
-#define VM_FLAG_NO_NODE (1u << 3)
-
-struct vm_score_slot {
+struct tire_score_slot {
   uint32_t seq; // per-slot seqlock: a reader detects being lapped, no timing assumptions
   uint32_t eligible_count;
   uint32_t active_count;
@@ -32,34 +27,33 @@ struct vm_score_slot {
   uint16_t lease_ttl_ms;
   float scores[NODES_CAP] __attribute__((aligned(64)));          // 0 == ineligible
   uint16_t eligible_ids[NODES_CAP] __attribute__((aligned(64))); // compact list of score > 0
-  float cum[NODES_CAP] __attribute__((aligned(64)));             // prefix sums of scores in list order (VM_NEEDS_CUM)
+  float cusum[NODES_CAP] __attribute__((aligned(64)));             // prefix sums of scores in list order
 } __attribute__((aligned(64)));
 
-struct vm_score_publisher {
+struct tire_score_publisher {
   uint64_t publish_count __attribute__((aligned(64))); // alone on its line; slot = count & MASK
   uint32_t topology_epoch;
-  struct vm_score_slot slots[VM_SCORE_RING_SLOTS] __attribute__((aligned(64)));
+  struct tire_score_slot slots[TIRE_SCORE_RING_SLOTS] __attribute__((aligned(64)));
 };
 
-static inline void vm_set_topology_epoch(struct vm_score_publisher *p, uint16_t epoch) {
+static inline void tire_set_topology_epoch_internal(struct tire_score_publisher *p, uint16_t epoch) {
   __atomic_store_n(&p->topology_epoch, epoch, __ATOMIC_RELAXED);
 }
 
-// Single writer (the scorer). `cum` may be NULL when no strategy needs it.
-static inline __attribute__((always_inline)) void vm_score_publish(struct vm_score_publisher *p, const float *scores,
-                                                                   const uint16_t *ids, const float *cum,
-                                                                   uint32_t n_eligible, uint32_t n_active,
-                                                                   uint32_t flags, uint16_t lease_ms,
-                                                                   float sticky_margin, uint64_t now_ns) {
+// Single writer (the scorer). `cusum` may be NULL when no strategy needs it.
+static inline __attribute__((always_inline)) void
+tire_score_publish(struct tire_score_publisher *p, const float *scores, const uint16_t *ids, const float *cusum,
+                   uint32_t n_eligible, uint32_t n_active, uint32_t flags, uint16_t lease_ms, float sticky_margin,
+                   uint64_t now_ns) {
   uint64_t cnt = __atomic_load_n(&p->publish_count, __ATOMIC_RELAXED);
-  struct vm_score_slot *s = &p->slots[(cnt + 1) & VM_SCORE_RING_MASK];
+  struct tire_score_slot *s = &p->slots[(cnt + 1) & TIRE_SCORE_RING_MASK];
   uint32_t sq = __atomic_load_n(&s->seq, __ATOMIC_RELAXED);
   __atomic_store_n(&s->seq, sq + 1, __ATOMIC_RELAXED);
   __atomic_thread_fence(__ATOMIC_RELEASE);
   memcpy(s->scores, scores, sizeof(float) * NODES_CAP);
   memcpy(s->eligible_ids, ids, sizeof(uint16_t) * n_eligible);
-  if (cum != NULL) {
-    memcpy(s->cum, cum, sizeof(float) * n_eligible);
+  if (cusum != NULL) {
+    memcpy(s->cusum, cusum, sizeof(float) * n_eligible);
   }
   s->eligible_count = n_eligible;
   s->active_count = n_active;
@@ -72,14 +66,14 @@ static inline __attribute__((always_inline)) void vm_score_publish(struct vm_sco
   __atomic_store_n(&p->publish_count, cnt + 1, __ATOMIC_RELEASE);
 }
 
-// Tear-free copy of the latest scores (diagnostics and tests; transports use router.h).
-static inline uint32_t vm_score_copy(const struct vm_score_publisher *p, float *dst, uint32_t *active) {
+// Tear-free copy of the latest scores (diagnostics and tests; frontends use the tire_lb_* API).
+static inline uint32_t tire_score_copy(const struct tire_score_publisher *p, float *dst, uint32_t *active) {
   for (;;) {
     uint64_t cnt = __atomic_load_n(&p->publish_count, __ATOMIC_ACQUIRE);
-    const struct vm_score_slot *s = &p->slots[cnt & VM_SCORE_RING_MASK];
+    const struct tire_score_slot *s = &p->slots[cnt & TIRE_SCORE_RING_MASK];
     uint32_t s0 = __atomic_load_n(&s->seq, __ATOMIC_ACQUIRE);
     if (s0 & 1) {
-      vm_cpu_relax();
+      tire_cpu_relax();
       continue;
     }
     memcpy(dst, s->scores, sizeof(float) * NODES_CAP);
@@ -95,10 +89,10 @@ static inline uint32_t vm_score_copy(const struct vm_score_publisher *p, float *
   }
 }
 
-struct vm_engine {
-  struct vm_cfg cfg; // private immutable snapshot
-  struct vm_ingress *ing;
-  const struct vm_cfg_store *cfg_store;
+struct tire_scorer {
+  struct tire_cfg cfg; // private immutable snapshot
+  struct tire_ingress *ing;
+  const struct tire_cfg_store *cfg_store;
   uint64_t cfg_seen;
 
   // Per-node smoothed history: the "prev" of the old design, but time-constant based (spike memory).
@@ -108,7 +102,7 @@ struct vm_engine {
   float inv_std[METRICS_CAP] __attribute__((aligned(64)));
   float scores[NODES_CAP] __attribute__((aligned(64)));
   uint16_t eligible_ids[NODES_CAP] __attribute__((aligned(64)));
-  float cum[NODES_CAP] __attribute__((aligned(64)));
+  float cusum[NODES_CAP] __attribute__((aligned(64)));
 
   uint64_t active[NODE_MASK_WORDS];      // scorer-private effective membership (liveness applied)
   uint64_t force_tiles[TILE_MASK_WORDS]; // tiles to re-score regardless of dirty (joins, leaves, retries)
@@ -137,42 +131,38 @@ struct vm_engine {
   uint64_t st_leaves;
 };
 
-void vm_engine_init(struct vm_engine *e, struct vm_ingress *ing, const struct vm_cfg_store *cs);
-unsigned vm_engine_step(struct vm_engine *e, uint64_t now_ns);
-void vm_engine_publish(struct vm_engine *e, struct vm_score_publisher *pub, uint64_t now_ns);
+void tire_scorer_init(struct tire_scorer *e, struct tire_ingress *ing, const struct tire_cfg_store *cs);
+unsigned tire_scorer_step(struct tire_scorer *e, uint64_t now_ns);
+void tire_scorer_publish(struct tire_scorer *e, struct tire_score_publisher *pub, uint64_t now_ns);
 
 // ---- scorer thread -----------------------------------------------------------
-enum vm_wait_mode {
-  VM_WAIT_SPIN = 0,
-  VM_WAIT_SLEEP = 1
-};
 
-struct vm_runtime_opts {
+struct tire_runtime_opts {
   int cpu; // -1: don't pin
-  enum vm_wait_mode wait;
-  uint32_t sleep_ns;       // VM_WAIT_SLEEP: fixed cadence (old design: 100000)
+  enum tire_wait_mode wait;
+  uint32_t sleep_ns;       // TIRE_WAIT_SLEEP: fixed cadence (old design: 100000)
   uint32_t min_publish_ns; // coalesce bursts: at most one publish per interval (0 = every change)
-  uint32_t idle_park_ns;   // VM_WAIT_SPIN: after this long with no work, park with nanosleep ...
+  uint32_t idle_park_ns;   // TIRE_WAIT_SPIN: after this long with no work, park with nanosleep ...
   uint32_t park_sleep_ns;  // ... of this length, until work shows up again
 };
 
-struct vm_runtime {
+struct tire_runtime {
   pthread_t th;
-  struct vm_engine *engine;
-  struct vm_score_publisher *pub;
-  struct vm_runtime_opts opts;
+  struct tire_scorer *scorer;
+  struct tire_score_publisher *pub;
+  struct tire_runtime_opts opts;
   int run;
 };
 
-static inline void vm_runtime_opts_default(struct vm_runtime_opts *o) {
+static inline void tire_runtime_opts_default(struct tire_runtime_opts *o) {
   o->cpu = -1;
-  o->wait = VM_WAIT_SPIN;
+  o->wait = TIRE_WAIT_SPIN;
   o->sleep_ns = 100000;
   o->min_publish_ns = 10000;
   o->idle_park_ns = 2000000;
   o->park_sleep_ns = 50000;
 }
 
-int vm_runtime_start(struct vm_runtime *rt, struct vm_ingress *ing, struct vm_cfg_store *cs,
-                     struct vm_score_publisher *pub, const struct vm_runtime_opts *opts);
-void vm_runtime_stop(struct vm_runtime *rt);
+int tire_runtime_start(struct tire_runtime *rt, struct tire_ingress *ing, struct tire_cfg_store *cs,
+                       struct tire_score_publisher *pub, const struct tire_runtime_opts *opts);
+void tire_runtime_stop(struct tire_runtime *rt);

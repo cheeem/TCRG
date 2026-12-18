@@ -20,29 +20,30 @@
 #include <arm_neon.h>
 #endif
 
-#define VM_SCORE_EPS 1e-3f
+#define TIRE_SCORE_EPS 1e-3f
 
-#if defined(VM_FORCE_SCALAR)
-#define VM_SIMD_NAME "scalar"
+#if defined(TIRE_FORCE_SCALAR)
+#define TIRE_SIMD_NAME "scalar"
 #elif defined(__x86_64__) && defined(__AVX512F__)
-#define VM_USE_AVX512 1
-#define VM_SIMD_NAME "avx512"
+#define TIRE_USE_AVX512 1
+#define TIRE_SIMD_NAME "avx512"
 #elif defined(__x86_64__) && defined(__AVX2__) && defined(__FMA__)
-#define VM_USE_AVX2 1
-#define VM_SIMD_NAME "avx2"
+#define TIRE_USE_AVX2 1
+#define TIRE_SIMD_NAME "avx2"
 #elif defined(__aarch64__) && defined(__ARM_NEON)
-#define VM_USE_NEON 1
-#define VM_SIMD_NAME "neon"
+#define TIRE_USE_NEON 1
+#define TIRE_SIMD_NAME "neon"
 #else
-#define VM_SIMD_NAME "scalar"
+#define TIRE_SIMD_NAME "scalar"
 #endif
 
 // ----------------------------------------------------------------------------
 // Scalar reference: always compiled. It is the test oracle and the generic fallback.
 // ----------------------------------------------------------------------------
-static inline uint16_t vm_score_tile_ref(const float cur[METRICS_CAP][TILE_WIDTH], float trend[METRICS_CAP][TILE_WIDTH],
-                                         const struct vm_cfg *cfg, const float *mean, const float *inv_std,
-                                         uint16_t active, uint16_t prev_ok, float alpha, float out[TILE_WIDTH]) {
+static inline uint16_t tire_score_tile_ref(const float cur[METRICS_CAP][TILE_WIDTH],
+                                           float trend[METRICS_CAP][TILE_WIDTH], const struct tire_cfg *cfg,
+                                           const float *mean, const float *inv_std, uint16_t active, uint16_t prev_ok,
+                                           float alpha, float out[TILE_WIDTH]) {
   float sum[TILE_WIDTH] = {0};
   float l2[TILE_WIDTH] = {0};
   float vel[TILE_WIDTH] = {0};
@@ -73,15 +74,16 @@ static inline uint16_t vm_score_tile_ref(const float cur[METRICS_CAP][TILE_WIDTH
   }
   for (int l = 0; l < TILE_WIDTH; l++) {
     float s = cfg->base_score + sum[l] - cfg->lambda_outlier * l2[l] - cfg->gamma_spike * vel[l];
-    if (!(s > VM_SCORE_EPS)) {
-      s = VM_SCORE_EPS;
+    if (!(s > TIRE_SCORE_EPS)) {
+      s = TIRE_SCORE_EPS;
     }
     out[l] = ((valid >> l) & 1) ? s : 0.0f;
   }
   return (uint16_t)valid;
 }
 
-static inline void vm_transpose_tile_ref(const float aos[TILE_WIDTH][METRICS_CAP], float cur[METRICS_CAP][TILE_WIDTH]) {
+static inline void tire_transpose_tile_ref(const float aos[TILE_WIDTH][METRICS_CAP],
+                                           float cur[METRICS_CAP][TILE_WIDTH]) {
   for (int n = 0; n < TILE_WIDTH; n++) {
     for (int m = 0; m < METRICS_CAP; m++) {
       cur[m][n] = aos[n][m];
@@ -90,9 +92,9 @@ static inline void vm_transpose_tile_ref(const float aos[TILE_WIDTH][METRICS_CAP
 }
 
 // ----------------------------------------------------------------------------
-#if defined(VM_USE_AVX512)
+#if defined(TIRE_USE_AVX512)
 // ----------------------------------------------------------------------------
-static inline void vm_transpose_tile(const float aos[TILE_WIDTH][METRICS_CAP], float cur[METRICS_CAP][TILE_WIDTH]) {
+static inline void tire_transpose_tile(const float aos[TILE_WIDTH][METRICS_CAP], float cur[METRICS_CAP][TILE_WIDTH]) {
   __m512 r[16];
   __m512 t[16];
   __m512 u[16];
@@ -121,9 +123,9 @@ static inline void vm_transpose_tile(const float aos[TILE_WIDTH][METRICS_CAP], f
   }
 }
 
-static inline uint16_t vm_score_tile(const float cur[METRICS_CAP][TILE_WIDTH], float trend[METRICS_CAP][TILE_WIDTH],
-                                     const struct vm_cfg *cfg, const float *mean, const float *inv_std, uint16_t active,
-                                     uint16_t prev_ok, float alpha, float out[TILE_WIDTH]) {
+static inline uint16_t tire_score_tile(const float cur[METRICS_CAP][TILE_WIDTH], float trend[METRICS_CAP][TILE_WIDTH],
+                                       const struct tire_cfg *cfg, const float *mean, const float *inv_std,
+                                       uint16_t active, uint16_t prev_ok, float alpha, float out[TILE_WIDTH]) {
   const __m512 vz = _mm512_setzero_ps();
   const __m512 zc = _mm512_set1_ps(cfg->z_clip);
   const __m512 nzc = _mm512_set1_ps(-cfg->z_clip);
@@ -155,30 +157,30 @@ static inline uint16_t vm_score_tile(const float cur[METRICS_CAP][TILE_WIDTH], f
   __m512 s = _mm512_add_ps(_mm512_set1_ps(cfg->base_score), sum);
   s = _mm512_fnmadd_ps(_mm512_set1_ps(cfg->lambda_outlier), l2, s);
   s = _mm512_fnmadd_ps(_mm512_set1_ps(cfg->gamma_spike), vel, s);
-  s = _mm512_max_ps(s, _mm512_set1_ps(VM_SCORE_EPS));
+  s = _mm512_max_ps(s, _mm512_set1_ps(TIRE_SCORE_EPS));
   _mm512_store_ps(out, _mm512_maskz_mov_ps(valid, s));
   return (uint16_t)valid;
 }
 
 // ----------------------------------------------------------------------------
-#elif defined(VM_USE_AVX2)
+#elif defined(TIRE_USE_AVX2)
 // ----------------------------------------------------------------------------
-static inline __m256 vm_expand8(unsigned bits) {
+static inline __m256 tire_expand8(unsigned bits) {
   const __m256i pos = _mm256_setr_epi32(1, 2, 4, 8, 16, 32, 64, 128);
   return _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(_mm256_set1_epi32((int)bits), pos), pos));
 }
-#define vm_transpose_tile                                                                                              \
-  vm_transpose_tile_ref /* compilers turn this into decent shuffles; AVX-512 has a hand-written one */
+#define tire_transpose_tile                                                                                            \
+  tire_transpose_tile_ref /* compilers turn this into decent shuffles; AVX-512 has a hand-written one */
 
-static inline uint16_t vm_score_tile(const float cur[METRICS_CAP][TILE_WIDTH], float trend[METRICS_CAP][TILE_WIDTH],
-                                     const struct vm_cfg *cfg, const float *mean, const float *inv_std, uint16_t active,
-                                     uint16_t prev_ok, float alpha, float out[TILE_WIDTH]) {
+static inline uint16_t tire_score_tile(const float cur[METRICS_CAP][TILE_WIDTH], float trend[METRICS_CAP][TILE_WIDTH],
+                                       const struct tire_cfg *cfg, const float *mean, const float *inv_std,
+                                       uint16_t active, uint16_t prev_ok, float alpha, float out[TILE_WIDTH]) {
   const __m256 vz = _mm256_setzero_ps();
   const __m256 zc = _mm256_set1_ps(cfg->z_clip);
   const __m256 nzc = _mm256_set1_ps(-cfg->z_clip);
   const __m256 va = _mm256_set1_ps(alpha);
-  __m256 valid[2] = {vm_expand8(active & 0xFF), vm_expand8(active >> 8)};
-  const __m256 pok[2] = {vm_expand8(prev_ok & 0xFF), vm_expand8(prev_ok >> 8)};
+  __m256 valid[2] = {tire_expand8(active & 0xFF), tire_expand8(active >> 8)};
+  const __m256 pok[2] = {tire_expand8(prev_ok & 0xFF), tire_expand8(prev_ok >> 8)};
   __m256 sum[2] = {vz, vz};
   __m256 l2[2] = {vz, vz};
   __m256 vel[2] = {vz, vz};
@@ -210,7 +212,7 @@ static inline uint16_t vm_score_tile(const float cur[METRICS_CAP][TILE_WIDTH], f
   const __m256 vb = _mm256_set1_ps(cfg->base_score);
   const __m256 vl = _mm256_set1_ps(cfg->lambda_outlier);
   const __m256 vg = _mm256_set1_ps(cfg->gamma_spike);
-  const __m256 ve = _mm256_set1_ps(VM_SCORE_EPS);
+  const __m256 ve = _mm256_set1_ps(TIRE_SCORE_EPS);
   for (int h = 0; h < 2; h++) {
     __m256 s = _mm256_add_ps(vb, sum[h]);
     s = _mm256_fnmadd_ps(vl, l2[h], s);
@@ -222,13 +224,13 @@ static inline uint16_t vm_score_tile(const float cur[METRICS_CAP][TILE_WIDTH], f
 }
 
 // ----------------------------------------------------------------------------
-#elif defined(VM_USE_NEON)
+#elif defined(TIRE_USE_NEON)
 // ----------------------------------------------------------------------------
-#define vm_transpose_tile vm_transpose_tile_ref
+#define tire_transpose_tile tire_transpose_tile_ref
 
-static inline uint16_t vm_score_tile(const float cur[METRICS_CAP][TILE_WIDTH], float trend[METRICS_CAP][TILE_WIDTH],
-                                     const struct vm_cfg *cfg, const float *mean, const float *inv_std, uint16_t active,
-                                     uint16_t prev_ok, float alpha, float out[TILE_WIDTH]) {
+static inline uint16_t tire_score_tile(const float cur[METRICS_CAP][TILE_WIDTH], float trend[METRICS_CAP][TILE_WIDTH],
+                                       const struct tire_cfg *cfg, const float *mean, const float *inv_std,
+                                       uint16_t active, uint16_t prev_ok, float alpha, float out[TILE_WIDTH]) {
   const float32x4_t vz = vdupq_n_f32(0.0f);
   const float32x4_t zc = vdupq_n_f32(cfg->z_clip);
   const float32x4_t nzc = vdupq_n_f32(-cfg->z_clip);
@@ -270,7 +272,7 @@ static inline uint16_t vm_score_tile(const float cur[METRICS_CAP][TILE_WIDTH], f
   const float32x4_t vb = vdupq_n_f32(cfg->base_score);
   const float32x4_t vl = vdupq_n_f32(cfg->lambda_outlier);
   const float32x4_t vg = vdupq_n_f32(cfg->gamma_spike);
-  const float32x4_t ve = vdupq_n_f32(VM_SCORE_EPS);
+  const float32x4_t ve = vdupq_n_f32(TIRE_SCORE_EPS);
   unsigned mask = 0;
   for (int q = 0; q < 4; q++) {
     float32x4_t s = vaddq_f32(vb, sum[q]);
@@ -286,6 +288,6 @@ static inline uint16_t vm_score_tile(const float cur[METRICS_CAP][TILE_WIDTH], f
 // ----------------------------------------------------------------------------
 #else
 // ----------------------------------------------------------------------------
-#define vm_transpose_tile vm_transpose_tile_ref
-#define vm_score_tile vm_score_tile_ref
+#define tire_transpose_tile tire_transpose_tile_ref
+#define tire_score_tile tire_score_tile_ref
 #endif

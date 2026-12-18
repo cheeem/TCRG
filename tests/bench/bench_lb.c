@@ -1,32 +1,31 @@
 // Routing-algorithm microbenchmark: ns per ticket for every strategy, by eligible-set size and batch size,
 // optionally with concurrent reader threads while a writer republishes scores (seqlock + cache effects).
-// All strategies run in one binary through router_algos.h (the benchmark deliberately skips the compile-time
-// wrapper in router.h so the algorithms can be compared side by side).
-// usage: bench_router [threads=1] [seconds=1]    (use isolated cores for paper numbers)
+// All strategies run in one binary by passing the strategy enum to tire_lb_batch(), so they can be compared side by side.
+// usage: bench_lb [threads=1] [seconds=1] [csv-file]    (use isolated cores for paper numbers)
 #define _GNU_SOURCE
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include "router_algos.h"
+#include "lb.h"
 
-static struct vm_score_publisher *pub;
+static struct tire_score_publisher *pub;
 static float scores[NODES_CAP];
 static volatile int stop_flag;
 static int ELIGIBLE;
 
 static void publish_all(void) {
   uint16_t ids[NODES_CAP];
-  float cum[NODES_CAP];
+  float cusum[NODES_CAP];
   uint32_t n = 0;
   float acc = 0.0f;
   for (uint32_t i = 0; i < NODES_CAP; i++) {
     if (scores[i] > 0.0f) {
       ids[n] = (uint16_t)i;
       acc += scores[i];
-      cum[n++] = acc;
+      cusum[n++] = acc;
     }
   }
-  vm_score_publish(pub, scores, ids, cum, n, n, 0, 250, 5.0f, vm_now_ns());
+  tire_score_publish(pub, scores, ids, cusum, n, n, 0, 250, 5.0f, tire_now_ns());
 }
 
 static void setup_scores(int eligible) {
@@ -39,7 +38,7 @@ static void setup_scores(int eligible) {
 }
 
 struct targ {
-  vm_route_fn fn;
+  enum tire_lb_strategy strategy;
   int batch;
   uint64_t tickets;
   int id;
@@ -47,18 +46,18 @@ struct targ {
 
 static void *reader(void *arg) {
   struct targ *a = arg;
-  struct vm_route_state *st = aligned_alloc(64, (sizeof(*st) + 63) & ~63UL);
-  vm_route_state_init(st, 99 + (uint64_t)a->id);
-  struct vm_route_req *rq = calloc((size_t)a->batch, sizeof(*rq));
-  struct vm_ticket *tk = calloc((size_t)a->batch, sizeof(*tk));
+  struct tire_lb_state *st = aligned_alloc(64, (sizeof(*st) + 63) & ~63UL);
+  tire_lb_state_init(st, 99 + (uint64_t)a->id);
+  struct tire_lb_request *rq = calloc((size_t)a->batch, sizeof(*rq));
+  struct tire_ticket *tk = calloc((size_t)a->batch, sizeof(*tk));
   for (int i = 0; i < a->batch; i++) {
     rq[i].key = (uint64_t)i * 0x9E3779B97F4A7C15ULL;
-    rq[i].last_node = NO_NODE;
+    rq[i].last_node = TIRE_NO_NODE;
   }
   uint64_t done = 0;
   while (!stop_flag) {
     for (int k = 0; k < 64; k++) {
-      a->fn(pub, st, rq, tk, (size_t)a->batch);
+      tire_lb_batch(pub, st, a->strategy, rq, tk, (size_t)a->batch);
       for (int i = 0; i < a->batch; i++) {
         rq[i].key += 0x9E3779B97F4A7C15ULL;
         rq[i].last_node = tk[i].primary_node_index;
@@ -82,9 +81,9 @@ static void *writer(void *arg) {
       }
     }
     publish_all();
-    uint64_t until = vm_now_ns() + 20000;
-    while (vm_now_ns() < until) {
-      vm_cpu_relax();
+    uint64_t until = tire_now_ns() + 20000;
+    while (tire_now_ns() < until) {
+      tire_cpu_relax();
     }
   }
   return NULL;
@@ -93,6 +92,10 @@ static void *writer(void *arg) {
 int main(int argc, char **argv) {
   int threads = argc > 1 ? atoi(argv[1]) : 1;
   double secs = argc > 2 ? atof(argv[2]) : 1.0;
+  FILE *csv = argc > 3 ? fopen(argv[3], "w") : NULL;
+  if (csv != NULL) {
+    fprintf(csv, "strategy,eligible,batch,threads,ns_per_ticket,mtickets_per_s\n");
+  }
   if (threads < 1) {
     threads = 1;
   }
@@ -102,7 +105,7 @@ int main(int argc, char **argv) {
   printf("%-8s %9s %7s %14s %14s\n", "strategy", "eligible", "batch", "ns/ticket", "Mtickets/s");
   int sizes[2] = {64, 512};
   int batches[2] = {1, 64};
-  for (size_t s = 0; s < vm_strategies_len; s++) {
+  for (size_t s = 0; s < TIRE_LB_STRATEGY_COUNT; s++) {
     for (int si = 0; si < 2; si++) {
       for (int bi = 0; bi < 2; bi++) {
         ELIGIBLE = sizes[si];
@@ -112,7 +115,7 @@ int main(int argc, char **argv) {
         pthread_t wr;
         struct targ ta[64];
         for (int t = 0; t < threads; t++) {
-          ta[t].fn = vm_strategies[s].fn;
+          ta[t].strategy = (enum tire_lb_strategy)s;
           ta[t].batch = batches[bi];
           ta[t].tickets = 0;
           ta[t].id = t;
@@ -133,9 +136,18 @@ int main(int argc, char **argv) {
           pthread_join(wr, NULL);
         }
         double mt = (double)total / secs / 1e6;
-        printf("%-8s %9d %7d %14.1f %14.2f\n", vm_strategies[s].name, ELIGIBLE, batches[bi], 1e3 * threads / mt, mt);
+        double ns = 1e3 * threads / mt;
+        printf("%-8s %9d %7d %14.1f %14.2f\n", tire_lb_strategy_name((enum tire_lb_strategy)s), ELIGIBLE, batches[bi],
+               ns, mt);
+        if (csv != NULL) {
+          fprintf(csv, "%s,%d,%d,%d,%.2f,%.3f\n", tire_lb_strategy_name((enum tire_lb_strategy)s), ELIGIBLE,
+                  batches[bi], threads, ns, mt);
+        }
       }
     }
+  }
+  if (csv != NULL) {
+    fclose(csv);
   }
   return 0;
 }

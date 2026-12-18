@@ -1,4 +1,4 @@
-// Hubble/Cilium-style telemetry generator: N synthetic nodes send UDP telemetry (vm_wire_packet) to the judge.
+// Hubble/Cilium-style telemetry generator: N synthetic nodes send UDP telemetry (tire_wire_packet) to the judge.
 // Use it against the real XDP path (needs root + an interface), or against any UDP listener to inspect packets.
 //   telemetry_sender <ip> [port=9999] [nodes=128] [hz=20] [schema_gen=1] [seconds=10] [scenario=steady|gray|crash]
 // The node model matches tests/sim/sim.h: in-flight flows, cpu, http latency, 5xx rate, memory, tcp retransmits.
@@ -73,7 +73,7 @@ int main(int argc, char **argv) {
         rho = 0.99;
       }
       double queue = rho / (1.0 - rho);
-      struct vm_wire_packet pkt;
+      struct tire_wire_packet pkt;
       memset(&pkt, 0, sizeof(pkt));
       pkt.node_id = (uint16_t)i;
       pkt.schema_gen = (uint16_t)gen;
@@ -90,7 +90,7 @@ int main(int argc, char **argv) {
     struct timespec ts = {0, (long)(period * 1e9)};
     nanosleep(&ts, NULL);
   }
-  printf("sent %lu packets of %zu bytes (%s, %d nodes, %.0f Hz, schema_gen=%d)\n", sent, sizeof(struct vm_wire_packet),
-         scenario, nodes, hz, gen);
+  printf("sent %lu packets of %zu bytes (%s, %d nodes, %.0f Hz, schema_gen=%d)\n", sent,
+         sizeof(struct tire_wire_packet), scenario, nodes, hz, gen);
   return 0;
 }
