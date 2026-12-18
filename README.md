@@ -2,11 +2,7 @@
 
 TIRE turns fleet telemetry into per-request routing decisions. Node telemetry is ingested in the kernel (XDP) or by your own
 code, scored with SIMD kernels on a dedicated thread, published lock-free, and handed to frontend threads as 16-byte routing
-tickets by the load balancing (LB) API.
-
-**Vocabulary.** The *Router* is the whole deployed device: TIRE plus your frontend egress loop (TCP/QUIC/UDP/gRPC...).
-*TIRE* is this library. The *LB API* (`tire_lb_*`) is what each frontend thread calls. C identifiers never contain
-"router"; they use `tire_` (library), `tire_lb_` (load balancing API) and `tire_scorer` (internal scoring thread).
+tickets by the load balancing API.
 
 ## Using the library
 
